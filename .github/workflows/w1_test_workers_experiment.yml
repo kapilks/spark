@@ -1,0 +1,187 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Experiment (fork only): compare the serial SQL test jobs with SBT_TEST_WORKERS=2 on the same
+# precompiled artifact, sampling CPU and memory every 15 seconds.
+name: "W1 SBT test workers experiment"
+
+on:
+  push:
+    branches:
+    - 'w1-*'
+  workflow_dispatch:
+
+jobs:
+  precompile:
+    name: "Precompile Spark"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HADOOP_PROFILE: hadoop3
+      HIVE_PROFILE: hive2.3
+    steps:
+    - name: Bootstrap composite actions
+      uses: actions/checkout@v7
+    - name: Checkout and sync Spark repository
+      uses: ./.github/actions/checkout-and-sync
+      with:
+        ref: f9e32fb4427f32107917a5fad5aa666a39419751
+    - name: Setup build environment
+      uses: ./.github/actions/setup-build-env
+      with:
+        java-version: 21
+        coursier: cache
+    - name: Build Spark
+      run: |
+        ./build/sbt -Phadoop-3 -Pyarn -Pspark-ganglia-lgpl -Phadoop-cloud -Phive \
+          -Pkubernetes -Pjvm-profiler -Pkinesis-asl -Pcredential-aws -Phive-thriftserver \
+          -Pdocker-integration-tests -Pkubernetes-integration-tests -Pvolcano -Poidc-e2e \
+          Test/package streaming-kinesis-asl-assembly/assembly connect/assembly assembly/package
+    - name: Package compile output
+      run: |
+        find . -type d -name target -not -path './build/*' -not -path './.git/*' -print0 \
+          | tar --null -cf - -T - | zstd -c -T0 > compile-artifact.tar.zst
+        ls -lh compile-artifact.tar.zst
+    - name: Upload compile artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: spark-compile-${{ github.run_id }}
+        path: compile-artifact.tar.zst
+        retention-days: 1
+        if-no-files-found: error
+
+  test:
+    name: "sql - ${{ matrix.suite.key }} [${{ matrix.arm.name }}]"
+    needs: precompile
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+        - key: sql-other
+          included: ""
+          excluded: >-
+            org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
+        - key: sql-extended
+          included: org.apache.spark.tags.ExtendedSQLTest
+          excluded: ""
+        arm:
+        - name: serial
+          workers: ""
+          heap: ""
+        - name: w2
+          workers: "2"
+          heap: ""
+        - name: w2-heap3g
+          workers: "2"
+          heap: "3g"
+    env:
+      MODULES_TO_TEST: sql
+      INCLUDED_TAGS: ${{ matrix.suite.included }}
+      EXCLUDED_TAGS: ${{ matrix.suite.excluded }}
+      HADOOP_PROFILE: hadoop3
+      HIVE_PROFILE: hive2.3
+      SPARK_LOCAL_IP: localhost
+      SKIP_UNIDOC: true
+      SKIP_MIMA: true
+      SKIP_PACKAGING: true
+      SBT_TEST_TIMINGS_KEY: ${{ matrix.suite.key }}
+      ARM_WORKERS: ${{ matrix.arm.workers }}
+      ARM_HEAP: ${{ matrix.arm.heap }}
+    steps:
+    - name: Bootstrap composite actions
+      uses: actions/checkout@v7
+    - name: Checkout and sync Spark repository
+      uses: ./.github/actions/checkout-and-sync
+      with:
+        ref: f9e32fb4427f32107917a5fad5aa666a39419751
+    - name: Setup build environment
+      uses: ./.github/actions/setup-build-env
+      with:
+        java-version: 21
+        free-disk-space: host
+    - name: Install Python 3.12
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+        architecture: x64
+    - name: Install Python packages (Python 3.12)
+      run: |
+        python3.12 -m pip install 'numpy>=1.23.2' pyarrow 'pandas==2.3.3' pyyaml scipy unittest-xml-reporting 'lxml==4.9.4' 'grpcio==1.84.1' 'grpcio-status==1.84.1' 'protobuf==6.33.5' 'zstandard==0.25.0'
+    - name: Download precompiled artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: spark-compile-${{ github.run_id }}
+    - name: Extract precompiled artifact
+      run: |
+        zstd -dc compile-artifact.tar.zst | tar -xf -
+        rm compile-artifact.tar.zst
+    - name: Start resource sampler
+      run: |
+        nproc; free -m; df -h .
+        nohup bash -c 'while true; do
+          echo "$(date -u +%H:%M:%S) load=$(cut -d" " -f1 /proc/loadavg)" \
+            "cpu_busy=$(top -bn1 | awk "/^%Cpu/ {print 100-\$8}")" \
+            "mem_used_mb=$(free -m | awk "/^Mem:/ {print \$3}")" \
+            "mem_avail_mb=$(free -m | awk "/^Mem:/ {print \$7}")" \
+            "swap_used_mb=$(free -m | awk "/^Swap:/ {print \$3}")" \
+            "java_jvms=$(pgrep -c java)" \
+            "java_rss_mb=$(ps -C java -o rss= | awk "{s+=\$1} END {print int(s/1024)}")"
+          sleep 15
+        done' > resource-samples.log 2>&1 &
+    - name: Run tests
+      shell: 'script -q -e -c "bash {0}"'
+      run: |
+        export TERM=vt100
+        export SKIP_SCALA_BUILD=true
+        if [[ -n "$ARM_WORKERS" ]]; then
+          export SBT_TEST_WORKERS="$ARM_WORKERS"
+        else
+          export SERIAL_SBT_TESTS=1
+        fi
+        if [[ -n "$ARM_HEAP" ]]; then export HEAP_SIZE="$ARM_HEAP"; fi
+        start=$(date +%s)
+        ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" \
+          --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS"
+        echo "RUN_TESTS_SECONDS=$(( $(date +%s) - start ))"
+    - name: Summarize resource samples
+      if: always()
+      run: |
+        pkill -f 'while true; do' || true
+        echo "samples: $(wc -l < resource-samples.log)"
+        awk '{for (i = 2; i <= NF; i++) { split($i, kv, "="); v = kv[2] + 0;
+          if (v > max[kv[1]]) max[kv[1]] = v; sum[kv[1]] += v; n[kv[1]]++ } }
+          END { for (k in max) printf "%s avg=%.1f max=%.1f\n", k, sum[k] / n[k], max[k] }' \
+          resource-samples.log | sort
+        grep -h "SBT_TEST_WORKERS=" target/unit-tests.log 2>/dev/null | head -5 || true
+    - name: Upload test results and samples
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: w1-${{ matrix.suite.key }}-${{ matrix.arm.name }}
+        path: |
+          **/target/test-reports/*.xml
+          resource-samples.log
+    - name: Upload unit tests log files
+      if: ${{ !success() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: w1-unit-tests-log-${{ matrix.suite.key }}-${{ matrix.arm.name }}
+        path: "**/target/*.log"
