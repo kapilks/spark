@@ -75,14 +75,6 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-        - name: core-utils
-          key: core-utils
-          modules: >-
-            core, unsafe, kvstore, utils, utils-java, config,
-            network-common, network-shuffle, sketch, variant, launcher
-          included: ""
-          # ChunkedByteBufferOutputStreamSuite (SPARK-36464) writes > 2 GiB into the heap.
-          w2_heap: 4g
         - name: streaming-connect
           key: streaming-connect
           modules: >-
