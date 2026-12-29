@@ -83,15 +83,14 @@ jobs:
           included: org.apache.spark.tags.ExtendedSQLTest
           excluded: ""
         arm:
-        - name: serial
-          workers: ""
-          heap: ""
-        - name: w2
-          workers: "2"
-          heap: ""
-        - name: w2-heap3g
+        - name: w2-heap3g-sbt1536m
           workers: "2"
           heap: "3g"
+          sbt_xmx: "1536m"
+        - name: w2-heap4g-sbt1536m
+          workers: "2"
+          heap: ""
+          sbt_xmx: "1536m"
     env:
       MODULES_TO_TEST: sql
       INCLUDED_TAGS: ${{ matrix.suite.included }}
@@ -105,6 +104,7 @@ jobs:
       SBT_TEST_TIMINGS_KEY: ${{ matrix.suite.key }}
       ARM_WORKERS: ${{ matrix.arm.workers }}
       ARM_HEAP: ${{ matrix.arm.heap }}
+      ARM_SBT_XMX: ${{ matrix.arm.sbt_xmx }}
     steps:
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
@@ -133,22 +133,24 @@ jobs:
       run: |
         zstd -dc compile-artifact.tar.zst | tar -xf -
         rm compile-artifact.tar.zst
-    - name: Start resource sampler
-      run: |
-        nproc; free -m; df -h .
-        nohup bash -c 'while true; do
-          echo "$(date -u +%H:%M:%S) load=$(cut -d" " -f1 /proc/loadavg)" \
-            "cpu_busy=$(top -bn1 | awk "/^%Cpu/ {print 100-\$8}")" \
-            "mem_used_mb=$(free -m | awk "/^Mem:/ {print \$3}")" \
-            "mem_avail_mb=$(free -m | awk "/^Mem:/ {print \$7}")" \
-            "swap_used_mb=$(free -m | awk "/^Swap:/ {print \$3}")" \
-            "java_jvms=$(pgrep -c java)" \
-            "java_rss_mb=$(ps -C java -o rss= | awk "{s+=\$1} END {print int(s/1024)}")"
-          sleep 15
-        done' > resource-samples.log 2>&1 &
     - name: Run tests
       shell: 'script -q -e -c "bash {0}"'
       run: |
+        nproc; free -m
+        # Sample into the step log as well, so the data survives if the runner is killed.
+        (while true; do
+          echo "RES $(date -u +%H:%M:%S) load=$(cut -d' ' -f1 /proc/loadavg)" \
+            "mem_avail_mb=$(free -m | awk '/^Mem:/ {print $7}')" \
+            "swap_used_mb=$(free -m | awk '/^Swap:/ {print $3}')" \
+            "jvms=$(pgrep -c java)" \
+            "java_rss_mb=$(ps -C java -o rss= | awk '{s+=$1} END {print int(s/1024)}')" \
+            "py_rss_mb=$(ps -C python3,python3.12 -o rss= | awk '{s+=$1} END {print int(s/1024)}')" \
+            "top=$(ps -eo rss=,comm= --sort=-rss | head -3 | awk '{printf "%s:%dM,", $2, $1/1024}')" \
+            | tee -a resource-samples.log
+          sleep 30
+        done) &
+        sampler=$!
+        trap 'pkill -P "$sampler"; kill "$sampler"' EXIT
         export TERM=vt100
         export SKIP_SCALA_BUILD=true
         if [[ -n "$ARM_WORKERS" ]]; then
@@ -157,20 +159,29 @@ jobs:
           export SERIAL_SBT_TESTS=1
         fi
         if [[ -n "$ARM_HEAP" ]]; then export HEAP_SIZE="$ARM_HEAP"; fi
+        if [[ -n "$ARM_SBT_XMX" ]]; then
+          # build/sbt puts -Xms4g -Xmx4g before SBT_OPTS, so a later -Xmx wins. SBT_OPTS also
+          # replaces build/sbt's default options, so repeat them here.
+          export SBT_OPTS="-Xms512m -Xmx$ARM_SBT_XMX -Xss64m -XX:+IgnoreUnrecognizedVMOptions"
+          SBT_OPTS+=" -XX:+UnlockDiagnosticVMOptions -XX:GCLockerRetryAllocationCount=100"
+          SBT_OPTS+=" --enable-native-access=ALL-UNNAMED"
+        fi
         start=$(date +%s)
+        rc=0
         ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" \
-          --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS"
-        echo "RUN_TESTS_SECONDS=$(( $(date +%s) - start ))"
+          --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS" || rc=$?
+        echo "RUN_TESTS_SECONDS=$(( $(date +%s) - start )) exit=$rc"
+        exit $rc
     - name: Summarize resource samples
       if: always()
       run: |
-        pkill -f 'while true; do' || true
         echo "samples: $(wc -l < resource-samples.log)"
-        awk '{for (i = 2; i <= NF; i++) { split($i, kv, "="); v = kv[2] + 0;
-          if (v > max[kv[1]]) max[kv[1]] = v; sum[kv[1]] += v; n[kv[1]]++ } }
-          END { for (k in max) printf "%s avg=%.1f max=%.1f\n", k, sum[k] / n[k], max[k] }' \
-          resource-samples.log | sort
-        grep -h "SBT_TEST_WORKERS=" target/unit-tests.log 2>/dev/null | head -5 || true
+        sed 's/^RES [0-9:]* //' resource-samples.log | awk '{for (i = 1; i <= NF; i++) {
+          split($i, kv, "="); if (kv[1] == "top") continue; v = kv[2] + 0;
+          if (!(kv[1] in mn) || v < mn[kv[1]]) mn[kv[1]] = v;
+          if (v > mx[kv[1]]) mx[kv[1]] = v; sum[kv[1]] += v; n[kv[1]]++ } }
+          END { for (k in mx) printf "%s avg=%.1f min=%.1f max=%.1f\n", k, sum[k] / n[k], mn[k], mx[k] }' \
+          | sort
     - name: Upload test results and samples
       if: always()
       uses: actions/upload-artifact@v7
