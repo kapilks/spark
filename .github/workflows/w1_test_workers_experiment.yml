@@ -81,6 +81,8 @@ jobs:
             core, unsafe, kvstore, utils, utils-java, config,
             network-common, network-shuffle, sketch, variant, launcher
           included: ""
+          # ChunkedByteBufferOutputStreamSuite (SPARK-36464) writes > 2 GiB into the heap.
+          w2_heap: 4g
         - name: api-catalyst
           key: api-catalyst
           modules: api, catalyst, hive-thriftserver, udf-worker
@@ -91,15 +93,7 @@ jobs:
             streaming, sql-kafka-0-10, streaming-kafka-0-10, streaming-kinesis-asl,
             credential-aws, kubernetes, hadoop-cloud, spark-ganglia-lgpl, protobuf, connect, avro
           included: ""
-        - name: sql-dsv2
-          key: sql-dsv2
-          modules: sql
-          included: org.apache.spark.tags.DataSourceV2Test
         arm:
-        - name: serial
-          workers: ""
-          heap: ""
-          sbt_xmx: ""
         - name: w2-heap3g-sbt2g
           workers: "2"
           heap: "3g"
@@ -117,7 +111,7 @@ jobs:
       SKIP_PACKAGING: true
       SBT_TEST_TIMINGS_KEY: ${{ matrix.suite.key }}
       ARM_WORKERS: ${{ matrix.arm.workers }}
-      ARM_HEAP: ${{ matrix.arm.heap }}
+      ARM_HEAP: ${{ matrix.suite.w2_heap || matrix.arm.heap }}
       ARM_SBT_XMX: ${{ matrix.arm.sbt_xmx }}
     steps:
     - name: Bootstrap composite actions
@@ -210,6 +204,7 @@ jobs:
         path: "**/target/*.log"
 
   pyspark-image:
+    if: false
     name: "PySpark image build"
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -248,6 +243,7 @@ jobs:
         cache-from: type=registry,ref=ghcr.io/apache/spark/apache-spark-github-action-image-pyspark-python-312-cache:master
 
   pyspark:
+    if: false
     name: "${{ matrix.modules }} [parallelism ${{ matrix.parallelism }}]"
     needs: [precompile, pyspark-image]
     runs-on: ubuntu-latest

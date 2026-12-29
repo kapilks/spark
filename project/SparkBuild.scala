@@ -701,8 +701,12 @@ object SparkParallelTestGrouping {
           if (groupName == DEFAULT_TEST_GROUP) {
             defaultForkOptions
           } else {
+            // The JVM does not create java.io.tmpdir; tools like Mockito's inline mock maker fail
+            // if it is missing.
+            val groupTmpDir = baseDirectory.value / "target" / "tmp" / groupName
+            IO.createDirectory(groupTmpDir)
             defaultForkOptions.withRunJVMOptions(defaultForkOptions.runJVMOptions ++
-              Seq(s"-Djava.io.tmpdir=${baseDirectory.value}/target/tmp/$groupName"))
+              Seq(s"-Djava.io.tmpdir=$groupTmpDir"))
           }
         }
         new Tests.Group(
