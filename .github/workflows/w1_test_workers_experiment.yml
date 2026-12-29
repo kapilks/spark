@@ -67,7 +67,7 @@ jobs:
         if-no-files-found: error
 
   test:
-    name: "sql - ${{ matrix.suite.key }} [${{ matrix.arm.name }}]"
+    name: "sql - ${{ matrix.suite.name }} [${{ matrix.arm.name }} #${{ matrix.rep }}]"
     needs: precompile
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -75,28 +75,35 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-        - key: sql-other
-          included: ""
-          excluded: >-
-            org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
-        - key: sql-extended
+        # sql-extended split into a heavy job (the 4 multi-core suites that slow down most when
+        # sharing the runner) and a light job (everything else).
+        - name: sql-extended-heavy
+          key: sql-extended
           included: org.apache.spark.tags.ExtendedSQLTest
           excluded: ""
+          include_suites: >-
+            org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
+          exclude_suites: ""
+        - name: sql-extended-light
+          key: sql-extended
+          included: org.apache.spark.tags.ExtendedSQLTest
+          excluded: ""
+          include_suites: ""
+          exclude_suites: >-
+            org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
         arm:
         - name: w2-heap3g-sbt2g
           workers: "2"
           heap: "3g"
           sbt_xmx: "2g"
           extra_swap: ""
-        - name: w2-heap3g-sbt2g-swap8g
-          workers: "2"
-          heap: "3g"
-          sbt_xmx: "2g"
-          extra_swap: "8G"
+        rep: [1, 2]
     env:
       MODULES_TO_TEST: sql
       INCLUDED_TAGS: ${{ matrix.suite.included }}
       EXCLUDED_TAGS: ${{ matrix.suite.excluded }}
+      SBT_TEST_SUITES_INCLUDE: ${{ matrix.suite.include_suites }}
+      SBT_TEST_SUITES_EXCLUDE: ${{ matrix.suite.exclude_suites }}
       HADOOP_PROFILE: hadoop3
       HIVE_PROFILE: hive2.3
       SPARK_LOCAL_IP: localhost
@@ -192,7 +199,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: w1-${{ matrix.suite.key }}-${{ matrix.arm.name }}
+        name: w1-${{ matrix.suite.name }}-${{ matrix.arm.name }}-${{ matrix.rep }}
         path: |
           **/target/test-reports/*.xml
           resource-samples.log
@@ -200,5 +207,5 @@ jobs:
       if: ${{ !success() }}
       uses: actions/upload-artifact@v7
       with:
-        name: w1-unit-tests-log-${{ matrix.suite.key }}-${{ matrix.arm.name }}
+        name: w1-unit-tests-log-${{ matrix.suite.name }}-${{ matrix.arm.name }}-${{ matrix.rep }}
         path: "**/target/*.log"

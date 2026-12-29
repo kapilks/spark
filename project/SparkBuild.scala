@@ -614,6 +614,12 @@ object SparkParallelTestGrouping {
   private val pinnedToFirstBucket: Set[String] = sys.env.get("SBT_TEST_WORKERS_PINNED")
     .map(_.split(",").map(_.trim).toSet).getOrElse(Set.empty)
 
+  // Optional comma-separated suite lists, so one test job can be split into several CI jobs.
+  private def suiteList(env: String): Option[Set[String]] =
+    sys.env.get(env).map(_.split(",").map(_.trim).filter(_.nonEmpty).toSet).filter(_.nonEmpty)
+  private val includedSuites = suiteList("SBT_TEST_SUITES_INCLUDE")
+  private val excludedSuites = suiteList("SBT_TEST_SUITES_EXCLUDE").getOrElse(Set.empty)
+
   private def loadSuiteTimings(rootDir: File): Map[String, Double] = {
     val file = sys.env.get("SBT_TEST_TIMINGS_FILE").map(new File(_))
       .getOrElse(rootDir / "dev" / "sbt-test-timings.tsv")
@@ -662,7 +668,9 @@ object SparkParallelTestGrouping {
 
   lazy val settings = Seq(
     (Test / testGrouping) := {
-      val tests: Seq[TestDefinition] = (Test / definedTests).value
+      val tests: Seq[TestDefinition] = (Test / definedTests).value.filter { t =>
+        includedSuites.forall(_.contains(t.name)) && !excludedSuites.contains(t.name)
+      }
       val defaultForkOptions = ForkOptions(
         javaHome = javaHome.value,
         outputStrategy = outputStrategy.value,
