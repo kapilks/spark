@@ -17,8 +17,8 @@
 # under the License.
 #
 
-# Experiment (fork only): compare the serial SQL test jobs with SBT_TEST_WORKERS=2 on the same
-# precompiled artifact, sampling CPU and memory every 15 seconds.
+# Experiment (fork only): compare serial Scala test jobs with SBT_TEST_WORKERS=2, and PySpark test
+# jobs with --parallelism 1 vs 2, on the same precompiled artifact while sampling CPU and memory.
 name: "W1 SBT test workers experiment"
 
 on:
@@ -67,7 +67,7 @@ jobs:
         if-no-files-found: error
 
   test:
-    name: "sql - ${{ matrix.suite.name }} [${{ matrix.arm.name }} #${{ matrix.rep }}]"
+    name: "${{ matrix.suite.name }} [${{ matrix.arm.name }} #${{ matrix.rep }}]"
     needs: precompile
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -75,35 +75,40 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-        # sql-extended split into a heavy job (the 4 multi-core suites that slow down most when
-        # sharing the runner) and a light job (everything else).
-        - name: sql-extended-heavy
-          key: sql-extended
-          included: org.apache.spark.tags.ExtendedSQLTest
-          excluded: ""
-          include_suites: >-
-            org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
-          exclude_suites: ""
-        - name: sql-extended-light
-          key: sql-extended
-          included: org.apache.spark.tags.ExtendedSQLTest
-          excluded: ""
-          include_suites: ""
-          exclude_suites: >-
-            org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
+        - name: core-utils
+          key: core-utils
+          modules: >-
+            core, unsafe, kvstore, utils, utils-java, config,
+            network-common, network-shuffle, sketch, variant, launcher
+          included: ""
+        - name: api-catalyst
+          key: api-catalyst
+          modules: api, catalyst, hive-thriftserver, udf-worker
+          included: ""
+        - name: streaming-connect
+          key: streaming-connect
+          modules: >-
+            streaming, sql-kafka-0-10, streaming-kafka-0-10, streaming-kinesis-asl,
+            credential-aws, kubernetes, hadoop-cloud, spark-ganglia-lgpl, protobuf, connect, avro
+          included: ""
+        - name: sql-dsv2
+          key: sql-dsv2
+          modules: sql
+          included: org.apache.spark.tags.DataSourceV2Test
         arm:
+        - name: serial
+          workers: ""
+          heap: ""
+          sbt_xmx: ""
         - name: w2-heap3g-sbt2g
           workers: "2"
           heap: "3g"
           sbt_xmx: "2g"
-          extra_swap: ""
-        rep: [1, 2]
+        rep: [1]
     env:
-      MODULES_TO_TEST: sql
+      MODULES_TO_TEST: ${{ matrix.suite.modules }}
       INCLUDED_TAGS: ${{ matrix.suite.included }}
-      EXCLUDED_TAGS: ${{ matrix.suite.excluded }}
-      SBT_TEST_SUITES_INCLUDE: ${{ matrix.suite.include_suites }}
-      SBT_TEST_SUITES_EXCLUDE: ${{ matrix.suite.exclude_suites }}
+      EXCLUDED_TAGS: ""
       HADOOP_PROFILE: hadoop3
       HIVE_PROFILE: hive2.3
       SPARK_LOCAL_IP: localhost
@@ -114,7 +119,6 @@ jobs:
       ARM_WORKERS: ${{ matrix.arm.workers }}
       ARM_HEAP: ${{ matrix.arm.heap }}
       ARM_SBT_XMX: ${{ matrix.arm.sbt_xmx }}
-      ARM_EXTRA_SWAP: ${{ matrix.arm.extra_swap }}
     steps:
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
@@ -174,11 +178,6 @@ jobs:
           sed -i -e "s/^-J-Xmx.*/-J-Xmx$ARM_SBT_XMX/" -e "s/^-J-Xms.*/-J-Xms1g/" .sbtopts
           grep -- '^-J' .sbtopts
         fi
-        if [[ -n "$ARM_EXTRA_SWAP" ]]; then
-          sudo fallocate -l "$ARM_EXTRA_SWAP" /extra-swapfile && sudo chmod 600 /extra-swapfile
-          sudo mkswap /extra-swapfile >/dev/null && sudo swapon /extra-swapfile
-          free -m
-        fi
         start=$(date +%s)
         rc=0
         ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" \
@@ -209,3 +208,130 @@ jobs:
       with:
         name: w1-unit-tests-log-${{ matrix.suite.name }}-${{ matrix.arm.name }}-${{ matrix.rep }}
         path: "**/target/*.log"
+
+  pyspark-image:
+    name: "PySpark image build"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      packages: write
+    outputs:
+      image: ${{ steps.url.outputs.image }}
+    steps:
+    - name: Image URL
+      id: url
+      run: |
+        owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+        echo "image=ghcr.io/$owner/apache-spark-ci-image-pyspark-python-312:w1-${{ github.run_id }}" >> $GITHUB_OUTPUT
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Bootstrap composite actions
+      uses: actions/checkout@v7
+    - name: Checkout and sync Spark repository
+      uses: ./.github/actions/checkout-and-sync
+      with:
+        ref: f9e32fb4427f32107917a5fad5aa666a39419751
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Build and push (PySpark with python-312)
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      with:
+        context: ./dev/spark-test-image/python-312/
+        build-contexts: |
+          root=./
+        push: true
+        tags: ${{ steps.url.outputs.image }}
+        cache-from: type=registry,ref=ghcr.io/apache/spark/apache-spark-github-action-image-pyspark-python-312-cache:master
+
+  pyspark:
+    name: "${{ matrix.modules }} [parallelism ${{ matrix.parallelism }}]"
+    needs: [precompile, pyspark-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: ${{ needs.pyspark-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: >-
+        --cap-add=SYS_PTRACE
+        --security-opt seccomp=unconfined
+    strategy:
+      fail-fast: false
+      matrix:
+        modules:
+        - >-
+          pyspark-sql, pyspark-resource, pyspark-testing, pyspark-core, pyspark-errors, pyspark-logger
+        - pyspark-pandas-connect
+        parallelism: [1, 2]
+    env:
+      MODULES_TO_TEST: ${{ matrix.modules }}
+      HADOOP_PROFILE: hadoop3
+      HIVE_PROFILE: hive2.3
+      SPARK_LOCAL_IP: localhost
+      SKIP_UNIDOC: true
+      SKIP_MIMA: true
+      SKIP_PACKAGING: true
+      METASPACE_SIZE: 1g
+      BRANCH: master
+      PYSPARK_TEST_TIMEOUT: 450
+      PYTHON_TO_TEST: python3.12
+    steps:
+    - name: Bootstrap composite actions
+      uses: actions/checkout@v7
+    - name: Checkout and sync Spark repository
+      uses: ./.github/actions/checkout-and-sync
+      with:
+        ref: f9e32fb4427f32107917a5fad5aa666a39419751
+        set-safe-directory: 'true'
+    - name: Setup build environment
+      uses: ./.github/actions/setup-build-env
+      with:
+        java-version: 21
+        free-disk-space: container
+    - name: Download precompiled artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: spark-compile-${{ github.run_id }}
+    - name: Extract precompiled artifact
+      run: |
+        zstd -dc compile-artifact.tar.zst | tar -xf -
+        rm compile-artifact.tar.zst
+    - name: Run tests
+      shell: 'script -q -e -c "bash {0}"'
+      run: |
+        nproc; free -m || true
+        (while true; do
+          echo "RES $(date -u +%H:%M:%S) load=$(cut -d' ' -f1 /proc/loadavg)" \
+            "mem_avail_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)" \
+            "swap_free_mb=$(awk '/SwapFree/ {print int($2/1024)}' /proc/meminfo)" \
+            | tee -a resource-samples.log
+          sleep 30
+        done) &
+        sampler=$!
+        trap 'pkill -P "$sampler"; kill "$sampler"' EXIT
+        export SKIP_SCALA_BUILD=true
+        start=$(date +%s)
+        rc=0
+        ./dev/run-tests --parallelism ${{ matrix.parallelism }} --modules "$MODULES_TO_TEST" \
+          --python-executables "$PYTHON_TO_TEST" || rc=$?
+        echo "RUN_TESTS_SECONDS=$(( $(date +%s) - start )) exit=$rc"
+        exit $rc
+    - name: Upload test results and samples
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: w1-py-${{ strategy.job-index }}-parallelism-${{ matrix.parallelism }}
+        path: |
+          **/target/test-reports/*.xml
+          resource-samples.log
+    - name: Upload unit tests log files
+      if: ${{ !success() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: w1-py-unit-tests-log-${{ strategy.job-index }}-parallelism-${{ matrix.parallelism }}
+        path: "**/target/unit-tests.log"
