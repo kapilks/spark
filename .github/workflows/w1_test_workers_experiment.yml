@@ -83,14 +83,16 @@ jobs:
           included: org.apache.spark.tags.ExtendedSQLTest
           excluded: ""
         arm:
-        - name: w2-heap3g-sbt1536m
+        - name: w2-heap3g-sbt2g
           workers: "2"
           heap: "3g"
-          sbt_xmx: "1536m"
-        - name: w2-heap4g-sbt1536m
+          sbt_xmx: "2g"
+          extra_swap: ""
+        - name: w2-heap3g-sbt2g-swap8g
           workers: "2"
-          heap: ""
-          sbt_xmx: "1536m"
+          heap: "3g"
+          sbt_xmx: "2g"
+          extra_swap: "8G"
     env:
       MODULES_TO_TEST: sql
       INCLUDED_TAGS: ${{ matrix.suite.included }}
@@ -105,6 +107,7 @@ jobs:
       ARM_WORKERS: ${{ matrix.arm.workers }}
       ARM_HEAP: ${{ matrix.arm.heap }}
       ARM_SBT_XMX: ${{ matrix.arm.sbt_xmx }}
+      ARM_EXTRA_SWAP: ${{ matrix.arm.extra_swap }}
     steps:
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
@@ -160,11 +163,14 @@ jobs:
         fi
         if [[ -n "$ARM_HEAP" ]]; then export HEAP_SIZE="$ARM_HEAP"; fi
         if [[ -n "$ARM_SBT_XMX" ]]; then
-          # build/sbt puts -Xms4g -Xmx4g before SBT_OPTS, so a later -Xmx wins. SBT_OPTS also
-          # replaces build/sbt's default options, so repeat them here.
-          export SBT_OPTS="-Xms512m -Xmx$ARM_SBT_XMX -Xss64m -XX:+IgnoreUnrecognizedVMOptions"
-          SBT_OPTS+=" -XX:+UnlockDiagnosticVMOptions -XX:GCLockerRetryAllocationCount=100"
-          SBT_OPTS+=" --enable-native-access=ALL-UNNAMED"
+          # .sbtopts passes -J-Xmx8g -J-Xms4g to the SBT JVM after SBT_OPTS, so rewrite it.
+          sed -i -e "s/^-J-Xmx.*/-J-Xmx$ARM_SBT_XMX/" -e "s/^-J-Xms.*/-J-Xms1g/" .sbtopts
+          grep -- '^-J' .sbtopts
+        fi
+        if [[ -n "$ARM_EXTRA_SWAP" ]]; then
+          sudo fallocate -l "$ARM_EXTRA_SWAP" /extra-swapfile && sudo chmod 600 /extra-swapfile
+          sudo mkswap /extra-swapfile >/dev/null && sudo swapon /extra-swapfile
+          free -m
         fi
         start=$(date +%s)
         rc=0
