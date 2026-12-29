@@ -83,10 +83,6 @@ jobs:
           included: ""
           # ChunkedByteBufferOutputStreamSuite (SPARK-36464) writes > 2 GiB into the heap.
           w2_heap: 4g
-        - name: api-catalyst
-          key: api-catalyst
-          modules: api, catalyst, hive-thriftserver, udf-worker
-          included: ""
         - name: streaming-connect
           key: streaming-connect
           modules: >-
