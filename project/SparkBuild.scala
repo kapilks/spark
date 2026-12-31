@@ -602,9 +602,105 @@ object SparkParallelTestGrouping {
     case _ => DEFAULT_TEST_GROUP
   }
 
+  // SBT_TEST_WORKERS=N (N > 1) splits the default group into N buckets. Each bucket is a forked
+  // JVM with its own tmpdir, at most N forked groups run at once, and each JVM still runs one
+  // suite at a time (`testForkedParallel` stays false), so suites never share a JVM concurrently.
+  // Suites are assigned longest-first using the times in SBT_TEST_TIMINGS_FILE (default
+  // dev/sbt-test-timings.tsv, lines of "<key>\t<suite>\t<seconds>") whose key equals
+  // SBT_TEST_TIMINGS_KEY; a suite without a time counts as 1 second. Suites listed in
+  // SBT_TEST_WORKERS_PINNED stay in bucket 0, which keeps the default tmpdir.
+  val testWorkers: Int = sys.env.get("SBT_TEST_WORKERS").map(_.trim.toInt).getOrElse(1)
+
+  private val pinnedToFirstBucket: Set[String] = sys.env.get("SBT_TEST_WORKERS_PINNED")
+    .map(_.split(",").map(_.trim).toSet).getOrElse(Set.empty)
+
+  // Optional comma-separated suite lists, so one test job can be split into several CI jobs.
+  private def suiteList(env: String): Option[Set[String]] =
+    sys.env.get(env).map(_.split(",").map(_.trim).filter(_.nonEmpty).toSet).filter(_.nonEmpty)
+  private val includedSuites = suiteList("SBT_TEST_SUITES_INCLUDE")
+  private val excludedSuites = suiteList("SBT_TEST_SUITES_EXCLUDE").getOrElse(Set.empty)
+
+  // SBT_TEST_SHARD=i/n keeps only shard i (0-based) of n, so n CI jobs can split one module's
+  // suites. Suites are assigned longest-first by their SBT_TEST_TIMINGS_KEY times, so every job
+  // computes the same assignment from the same suite list.
+  private val testShard: Option[(Int, Int)] = sys.env.get("SBT_TEST_SHARD").map(_.trim)
+    .filter(_.nonEmpty).map { s =>
+      val Array(i, n) = s.split("/").map(_.trim.toInt)
+      require(n > 0 && i >= 0 && i < n, s"Invalid SBT_TEST_SHARD: $s")
+      (i, n)
+    }
+
+  private def shardTests(
+      tests: Seq[TestDefinition],
+      timings: => Map[String, Double]): Seq[TestDefinition] = testShard match {
+    case Some((shard, shards)) if shards > 1 =>
+      val loads = Array.fill(shards)(0.0)
+      val keep = scala.collection.mutable.Set[String]()
+      tests.map(_.name).distinct
+        .sortBy(n => (-timings.getOrElse(n, 1.0), n))
+        .foreach { n =>
+          val s = loads.indexOf(loads.min)
+          loads(s) += timings.getOrElse(n, 1.0)
+          if (s == shard) keep += n
+        }
+      tests.filter(t => keep.contains(t.name))
+    case _ => tests
+  }
+
+  private def loadSuiteTimings(rootDir: File): Map[String, Double] = {
+    val file = sys.env.get("SBT_TEST_TIMINGS_FILE").map(new File(_))
+      .getOrElse(rootDir / "dev" / "sbt-test-timings.tsv")
+    val key = sys.env.getOrElse("SBT_TEST_TIMINGS_KEY", "")
+    if (!file.isFile) {
+      Map.empty
+    } else {
+      IO.readLines(file).iterator
+        .filterNot(line => line.isEmpty || line.startsWith("#"))
+        .map(_.split("\t"))
+        .collect { case Array(k, suite, seconds) if k == key => suite -> seconds.toDouble }
+        .toMap
+    }
+  }
+
+  // Returns the groups with the default group split into `testWorkers` buckets. Groups that
+  // already have their own JVM are placed on the workers first, so the buckets balance around
+  // them. The result is ordered by descending total time so the longest groups start first.
+  private def splitDefaultGroup(
+      groups: Map[String, Seq[TestDefinition]],
+      timings: Map[String, Double]): Seq[(String, Seq[TestDefinition], Double)] = {
+    def time(test: TestDefinition): Double = timings.getOrElse(test.name, 1.0)
+    val defaultTests = groups.getOrElse(DEFAULT_TEST_GROUP, Seq.empty)
+    val otherGroups = (groups - DEFAULT_TEST_GROUP).toSeq
+      .map { case (name, tests) => (name, tests, tests.map(time).sum) }
+    val workerLoads = Array.fill(testWorkers)(0.0)
+    otherGroups.map(_._3).sorted.reverse.foreach { t =>
+      workerLoads(workerLoads.indexOf(workerLoads.min)) += t
+    }
+    val bucketOf = scala.collection.mutable.Map[String, Int]()
+    val (pinned, unpinned) = defaultTests.partition(t => pinnedToFirstBucket.contains(t.name))
+    pinned.foreach { t => bucketOf(t.name) = 0; workerLoads(0) += time(t) }
+    unpinned.sortBy(t => (-time(t), t.name)).foreach { t =>
+      val bucket = workerLoads.indexOf(workerLoads.min)
+      bucketOf(t.name) = bucket
+      workerLoads(bucket) += time(t)
+    }
+    val buckets = (0 until testWorkers).map { bucket =>
+      val name = if (bucket == 0) DEFAULT_TEST_GROUP else s"${DEFAULT_TEST_GROUP}_$bucket"
+      // Keep the serial run order within each bucket.
+      val tests = defaultTests.filter(t => bucketOf(t.name) == bucket)
+      (name, tests, tests.map(time).sum)
+    }.filter(_._2.nonEmpty)
+    (otherGroups ++ buckets).sortBy(g => (-g._3, g._1))
+  }
+
   lazy val settings = Seq(
     (Test / testGrouping) := {
-      val tests: Seq[TestDefinition] = (Test / definedTests).value
+      val rootDir = (ThisBuild / baseDirectory).value
+      val tests: Seq[TestDefinition] = shardTests(
+        (Test / definedTests).value.filter { t =>
+          includedSuites.forall(_.contains(t.name)) && !excludedSuites.contains(t.name)
+        },
+        loadSuiteTimings(rootDir))
       val defaultForkOptions = ForkOptions(
         javaHome = javaHome.value,
         outputStrategy = outputStrategy.value,
@@ -614,13 +710,32 @@ object SparkParallelTestGrouping {
         connectInput = connectInput.value,
         envVars = (Test / envVars).value
       )
-      tests.groupBy(test => testNameToTestGroup(test.name)).map { case (groupName, groupTests) =>
+      val grouped = tests.groupBy(test => testNameToTestGroup(test.name))
+      val log = streams.value.log
+      val projectName = name.value
+      val ordered: Seq[(String, Seq[TestDefinition])] = if (testWorkers > 1) {
+        val timings = loadSuiteTimings(rootDir)
+        val groups = splitDefaultGroup(grouped, timings)
+        if (tests.nonEmpty) {
+          val summary = groups.map { case (g, ts, t) => f"$g(${ts.size}, ${t / 60}%.1fm)" }
+          log.info(s"SBT_TEST_WORKERS=$testWorkers $projectName test groups, " +
+            s"${timings.size} timings: ${summary.mkString(", ")}")
+        }
+        groups.map { case (g, ts, _) => (g, ts) }
+      } else {
+        grouped.toSeq
+      }
+      ordered.map { case (groupName, groupTests) =>
         val forkOptions = {
           if (groupName == DEFAULT_TEST_GROUP) {
             defaultForkOptions
           } else {
+            // The JVM does not create java.io.tmpdir; tools like Mockito's inline mock maker fail
+            // if it is missing.
+            val groupTmpDir = baseDirectory.value / "target" / "tmp" / groupName
+            IO.createDirectory(groupTmpDir)
             defaultForkOptions.withRunJVMOptions(defaultForkOptions.runJVMOptions ++
-              Seq(s"-Djava.io.tmpdir=${baseDirectory.value}/target/tmp/$groupName"))
+              Seq(s"-Djava.io.tmpdir=$groupTmpDir"))
           }
         }
         new Tests.Group(
@@ -2119,9 +2234,10 @@ object TestSettings {
     }).value,
     (Global / concurrentRestrictions) := {
       // The number of concurrent test groups is empirically chosen based on experience
-      // with Jenkins flakiness.
+      // with Jenkins flakiness. SBT_TEST_WORKERS overrides it to match its bucket count.
+      val workers = SparkParallelTestGrouping.testWorkers
       if (sys.env.contains("SERIAL_SBT_TESTS")) (Global / concurrentRestrictions).value
-      else Seq(Tags.limit(Tags.ForkedTestGroup, 4))
+      else Seq(Tags.limit(Tags.ForkedTestGroup, if (workers > 1) workers else 4))
     }
   )
 

@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
+import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, DefaultCatalogManager, Identifier, InMemoryChangelogCatalog}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.internal.SQLConf
@@ -80,6 +81,9 @@ class ProtoToParsedPlanTestSuite extends SharedSparkSession with ResourceHelper 
 
   override def beforeAll(): Unit = {
     super.beforeAll()
+    // The plugin registry is a JVM-wide cache; reload it so this suite's extension configs apply
+    // even if an earlier suite in the same JVM initialized it.
+    SparkConnectPluginRegistry.reset()
 
     Utils.classForName("org.h2.Driver")
     // Extra properties that will be specified for our database. We need these to test
@@ -110,6 +114,7 @@ class ProtoToParsedPlanTestSuite extends SharedSparkSession with ResourceHelper 
     if (cleanOrphanedGoldenFiles) {
       cleanOrphanedGoldenFile()
     }
+    SparkConnectPluginRegistry.reset()
     super.afterAll()
   }
 

@@ -326,7 +326,16 @@ jobs:
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
             included-tags: org.apache.spark.tags.ExtendedSQLTest
-            comment: "- extended tests"
+            # The 4 multi-core suites that dominate this tag run in their own job.
+            suites-include: org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
+            comment: "- extended tests heavy"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            included-tags: org.apache.spark.tags.ExtendedSQLTest
+            suites-exclude: org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
+            comment: "- extended tests light"
           - modules: sql
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
@@ -350,7 +359,15 @@ jobs:
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
             excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
-            comment: "- other tests"
+            shard: 0/2
+            comment: "- other tests 1 of 2"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
+            shard: 1/2
+            comment: "- other tests 2 of 2"
         exclude:
           - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
           # Skip the core/utils group when a PR doesn't touch those modules (e.g. SQL-only or
@@ -362,6 +379,9 @@ jobs:
       MODULES_TO_TEST: ${{ matrix.modules }}
       EXCLUDED_TAGS: ${{ matrix.excluded-tags }}
       INCLUDED_TAGS: ${{ matrix.included-tags }}
+      SBT_TEST_SUITES_INCLUDE: ${{ matrix.suites-include }}
+      SBT_TEST_SUITES_EXCLUDE: ${{ matrix.suites-exclude }}
+      SBT_TEST_SHARD: ${{ matrix.shard }}
       HADOOP_PROFILE: ${{ matrix.hadoop }}
       HIVE_PROFILE: ${{ matrix.hive }}
       GITHUB_PREV_SHA: ${{ github.event.before }}
@@ -414,8 +434,51 @@ jobs:
         if [[ "$MODULES_TO_TEST" == "hive" ]] && [[ "$EXCLUDED_TAGS" == "org.apache.spark.tags.SlowHiveTest" ]]; then export METASPACE_SIZE=2g; fi
         export SKIP_SCALA_BUILD=true
         echo "Reusing precompiled artifact, skipping local SBT build."
-        export SERIAL_SBT_TESTS=1
-        ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS"
+        # Pick the suite-timings key and the number of test JVMs for this job. Two JVMs per
+        # 4-vCPU / 16 GB runner speed up most jobs 1.3-1.5x; api-catalyst gets slower, and yarn
+        # is short, so they stay serial.
+        case "$MODULES_TO_TEST|$INCLUDED_TAGS|$EXCLUDED_TAGS" in
+          core,*) key=core-utils ;;
+          api,*) key=api-catalyst ;;
+          mllib-local,*) key=mllib ;;
+          streaming,*) key=streaming-connect ;;
+          yarn*) key=yarn ;;
+          "hive|org.apache.spark.tags.SlowHiveTest|") key=hive-slow ;;
+          hive*) key=hive-other ;;
+          *ExtendedSQLTest\|) key=sql-extended ;;
+          *SlowSQLTest\|) key=sql-slow ;;
+          *DataSourceV2Test\|) key=sql-dsv2 ;;
+          *StreamingSQLTest\|) key=sql-streaming ;;
+          sql*) key=sql-other ;;
+          *) key="" ;;
+        esac
+        export SBT_TEST_TIMINGS_KEY="$key"
+        case "$key" in
+          api-catalyst|yarn|"") export SERIAL_SBT_TESTS=1 ;;
+          *)
+            export SBT_TEST_WORKERS=2
+            # 2 x (3g heap + metaspace) + a 2g SBT JVM fits in 16 GB. The core job has a test
+            # that writes more than 2 GiB into the heap.
+            if [[ "$key" == "core-utils" ]]; then export HEAP_SIZE=4g; else export HEAP_SIZE=3g; fi
+            # .sbtopts passes -J-Xmx8g after SBT_OPTS, so SBT_OPTS cannot cap the SBT JVM.
+            sed -i -e "s/^-J-Xmx.*/-J-Xmx2g/" -e "s/^-J-Xms.*/-J-Xms1g/" .sbtopts
+            ;;
+        esac
+        echo "SBT_TEST_TIMINGS_KEY=$key SBT_TEST_WORKERS=${SBT_TEST_WORKERS:-1} HEAP_SIZE=${HEAP_SIZE:-default} SBT_TEST_SHARD=$SBT_TEST_SHARD"
+        (while true; do
+          echo "RES $(date -u +%H:%M:%S) load=$(cut -d' ' -f1 /proc/loadavg)" \
+            "mem_avail_mb=$(free -m | awk '/^Mem:/ {print $7}')" \
+            "swap_used_mb=$(free -m | awk '/^Swap:/ {print $3}')" \
+            "java_rss_mb=$(ps -C java -o rss= | awk '{s+=$1} END {print int(s/1024)}')"
+          sleep 60
+        done) &
+        sampler=$!
+        trap 'pkill -P "$sampler"; kill "$sampler"' EXIT
+        start=$(date +%s)
+        rc=0
+        ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS" || rc=$?
+        echo "RUN_TESTS_SECONDS=$(( $(date +%s) - start )) exit=$rc"
+        exit $rc
     - name: Upload test results to report
       if: always()
       uses: actions/upload-artifact@v7
@@ -681,7 +744,15 @@ jobs:
           export SKIP_PACKAGING=false
           echo "Python Packaging Tests Enabled!"
         fi
-        ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" --python-executables "$PYTHON_TO_TEST"
+        # Two test processes per runner: pyspark-sql measured 1.36x faster; pandas-connect gained
+        # only 1.04x, so it stays at 1.
+        parallelism=2
+        if [[ "$MODULES_TO_TEST" == "pyspark-pandas-connect" ]]; then parallelism=1; fi
+        start=$(date +%s)
+        rc=0
+        ./dev/run-tests --parallelism "$parallelism" --modules "$MODULES_TO_TEST" --python-executables "$PYTHON_TO_TEST" || rc=$?
+        echo "RUN_TESTS_SECONDS=$(( $(date +%s) - start )) parallelism=$parallelism exit=$rc"
+        exit $rc
     - name: Run tests for old client
       env:
         SPARK_TESTING: 1

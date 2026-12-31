@@ -43,7 +43,7 @@ import org.mockito.Mockito.when
 import org.scalatest.time.SpanSugar._
 import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkFunSuite, TaskContext}
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.launcher.SparkLauncher
@@ -1681,6 +1681,18 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
 
   test("isPushBasedShuffleEnabled when PUSH_BASED_SHUFFLE_ENABLED " +
     "and SHUFFLE_SERVICE_ENABLED are both set to true in YARN mode with maxAttempts set to 1") {
+    // isPushBasedShuffleEnabled prefers SparkEnv's serializer, which may be leaked by a suite
+    // that ran earlier in the same JVM.
+    val previousEnv = SparkEnv.get
+    SparkEnv.set(null)
+    try {
+      checkPushBasedShuffleEnabledInYarnMode()
+    } finally {
+      SparkEnv.set(previousEnv)
+    }
+  }
+
+  private def checkPushBasedShuffleEnabledInYarnMode(): Unit = {
     val conf = new SparkConf()
     assert(Utils.isPushBasedShuffleEnabled(conf, isDriver = true) === false)
     conf.set(PUSH_BASED_SHUFFLE_ENABLED, true)

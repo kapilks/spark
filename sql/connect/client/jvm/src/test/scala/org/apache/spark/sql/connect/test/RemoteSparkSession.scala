@@ -106,6 +106,10 @@ object SparkConnectServerUtils {
    * configs, we add them here
    */
   private def testConfigs: Seq[String] = {
+    // Each test JVM starts its own server, so keep the embedded Derby metastore (single process)
+    // and the warehouse private to this server instead of sharing them under SPARK_HOME.
+    val serverDir = java.nio.file.Files.createTempDirectory("spark-connect-e2e").toFile
+    serverDir.deleteOnExit()
     val catalogImplementation = if (IntegrationTestUtils.isSparkHiveJarAvailable) {
       "hive"
     } else {
@@ -129,6 +133,9 @@ object SparkConnectServerUtils {
       "spark.sql.catalogImplementation=" + catalogImplementation,
       // Fewer shuffle partitions to speed up testing, matching TestSQLContext.
       "spark.sql.shuffle.partitions=5",
+      s"spark.sql.warehouse.dir=${new File(serverDir, "spark-warehouse").getCanonicalPath}",
+      "spark.hadoop.javax.jdo.option.ConnectionURL=jdbc:derby:;databaseName=" +
+        s"${new File(serverDir, "metastore_db").getCanonicalPath};create=true",
       // Make the server terminate reattachable streams every 1 second and 123 bytes,
       // to make the tests exercise reattach.
       "spark.connect.execute.reattachable.senderMaxStreamDuration=1s",
