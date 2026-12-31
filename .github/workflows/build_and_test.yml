@@ -290,10 +290,8 @@ jobs:
         hive:
           - hive2.3
         # Note that the modules below are from sparktestsupport/modules.py.
+        # Jobs that usually take 45 minutes or more. Shorter jobs are in build-short.
         modules:
-          - >-
-            core, unsafe, kvstore, utils, utils-java, config,
-            network-common, network-shuffle, sketch, variant, launcher
           - >-
             api, catalyst, hive-thriftserver, udf-worker
           - >-
@@ -301,41 +299,16 @@ jobs:
           - >-
             streaming, sql-kafka-0-10, streaming-kafka-0-10, streaming-kinesis-asl,
             credential-aws, kubernetes, hadoop-cloud, spark-ganglia-lgpl, protobuf, connect, avro
-          - yarn
-        # Here, we split Hive and SQL tests into some of slow ones and the rest of them.
         included-tags: [""]
         excluded-tags: [""]
         comment: [""]
         include:
-          # Hive tests
-          - modules: hive
-            java: ${{ inputs.java }}
-            hadoop: ${{ inputs.hadoop }}
-            hive: hive2.3
-            included-tags: org.apache.spark.tags.SlowHiveTest
-            comment: "- slow tests"
           - modules: hive
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
             excluded-tags: org.apache.spark.tags.SlowHiveTest
             comment: "- other tests"
-          # SQL tests
-          - modules: sql
-            java: ${{ inputs.java }}
-            hadoop: ${{ inputs.hadoop }}
-            hive: hive2.3
-            included-tags: org.apache.spark.tags.ExtendedSQLTest
-            # The 4 multi-core suites that dominate this tag run in their own job.
-            suites-include: org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
-            comment: "- extended tests heavy"
-          - modules: sql
-            java: ${{ inputs.java }}
-            hadoop: ${{ inputs.hadoop }}
-            hive: hive2.3
-            included-tags: org.apache.spark.tags.ExtendedSQLTest
-            suites-exclude: org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
-            comment: "- extended tests light"
           - modules: sql
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
@@ -354,27 +327,7 @@ jobs:
             hive: hive2.3
             included-tags: org.apache.spark.tags.StreamingSQLTest
             comment: "- streaming tests"
-          - modules: sql
-            java: ${{ inputs.java }}
-            hadoop: ${{ inputs.hadoop }}
-            hive: hive2.3
-            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
-            shard: 0/2
-            comment: "- other tests 1 of 2"
-          - modules: sql
-            java: ${{ inputs.java }}
-            hadoop: ${{ inputs.hadoop }}
-            hive: hive2.3
-            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
-            shard: 1/2
-            comment: "- other tests 2 of 2"
-        exclude:
-          - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
-          # Skip the core/utils group when a PR doesn't touch those modules (e.g. SQL-only or
-          # PySpark-only changes). The precondition is opt-out: omitted means run (so periodic
-          # full-build workflows that set only "build": "true" keep running this entry).
-          - modules: ${{ fromJson(needs.precondition.outputs.required).build-core-utils == 'false' && 'core, unsafe, kvstore, utils, utils-java, config, network-common, network-shuffle, sketch, variant, launcher' }}
-    env:
+    env: &build-env
       DEVELOCITY_ACCESS_KEY: ${{ secrets.SPARK_DEVELOCITY_ACCESS_KEY }}
       MODULES_TO_TEST: ${{ matrix.modules }}
       EXCLUDED_TAGS: ${{ matrix.excluded-tags }}
@@ -389,7 +342,7 @@ jobs:
       SKIP_UNIDOC: true
       SKIP_MIMA: true
       SKIP_PACKAGING: true
-    steps:
+    steps: &build-steps
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
     - name: Checkout and sync Spark repository
@@ -436,7 +389,8 @@ jobs:
         echo "Reusing precompiled artifact, skipping local SBT build."
         # Pick the suite-timings key and the number of test JVMs for this job. Two JVMs per
         # 4-vCPU / 16 GB runner speed up most jobs 1.3-1.5x; api-catalyst gets slower, and yarn
-        # is short, so they stay serial.
+        # is short, so they stay serial. sql-streaming's join suites slow down about 1.8x when sharing
+        # the CPU, so it is serial too.
         case "$MODULES_TO_TEST|$INCLUDED_TAGS|$EXCLUDED_TAGS" in
           core,*) key=core-utils ;;
           api,*) key=api-catalyst ;;
@@ -454,7 +408,7 @@ jobs:
         esac
         export SBT_TEST_TIMINGS_KEY="$key"
         case "$key" in
-          api-catalyst|yarn|"") export SERIAL_SBT_TESTS=1 ;;
+          api-catalyst|yarn|sql-streaming|"") export SERIAL_SBT_TESTS=1 ;;
           *)
             export SBT_TEST_WORKERS=2
             # 2 x (3g heap + metaspace) + a 2g SBT JVM fits in 16 GB. The core job has a test
@@ -506,6 +460,87 @@ jobs:
       with:
         name: yarn-app-log-${{ matrix.comment }}-${{ matrix.java }}-${{ matrix.hadoop }}-${{ matrix.hive }}
         path: "**/target/test/data/"
+
+  # Starts after the gate below, so the long jobs in `build`, `pyspark` and the integration jobs
+  # are queued first and get the 20 free-plan runner slots before these.
+  short-test-gate:
+    name: "Queue shorter test jobs"
+    needs: [precondition, precompile]
+    if: fromJson(needs.precondition.outputs.required).build == 'true' || fromJson(needs.precondition.outputs.required).pyspark == 'true' || fromJson(needs.precondition.outputs.required).pyspark-pandas == 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+    - run: sleep 30
+
+  build-short:
+    name: "Build modules: ${{ matrix.modules }} ${{ matrix.comment }}"
+    needs: [precondition, precompile, short-test-gate]
+    if: fromJson(needs.precondition.outputs.required).build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.build_timeout_minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        java:
+          - ${{ inputs.java }}
+        hadoop:
+          - ${{ inputs.hadoop }}
+        hive:
+          - hive2.3
+        # Note that the modules below are from sparktestsupport/modules.py.
+        modules:
+          - >-
+            core, unsafe, kvstore, utils, utils-java, config,
+            network-common, network-shuffle, sketch, variant, launcher
+          - yarn
+        included-tags: [""]
+        excluded-tags: [""]
+        comment: [""]
+        include:
+          - modules: hive
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            included-tags: org.apache.spark.tags.SlowHiveTest
+            comment: "- slow tests"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            included-tags: org.apache.spark.tags.ExtendedSQLTest
+            # The 4 multi-core suites that dominate this tag run in their own job.
+            suites-include: org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
+            comment: "- extended tests heavy"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            included-tags: org.apache.spark.tags.ExtendedSQLTest
+            suites-exclude: org.apache.spark.sql.SQLQueryTestSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuite,org.apache.spark.sql.execution.streaming.state.RocksDBSuiteWithRowChecksum,org.apache.spark.sql.execution.datasources.parquet.ParquetV1FilterSuite
+            comment: "- extended tests light"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
+            shard: 0/2
+            comment: "- other tests 1 of 2"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
+            shard: 1/2
+            comment: "- other tests 2 of 2"
+        exclude:
+          - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
+          # Skip the core/utils group when a PR doesn't touch those modules (e.g. SQL-only or
+          # PySpark-only changes). The precondition is opt-out: omitted means run (so periodic
+          # full-build workflows that set only "build": "true" keep running this entry).
+          - modules: ${{ fromJson(needs.precondition.outputs.required).build-core-utils == 'false' && 'core, unsafe, kvstore, utils, utils-java, config, network-common, network-shuffle, sketch, variant, launcher' }}
+    env: *build-env
+    steps: *build-steps
 
   infra-image:
     name: "Base image build"
@@ -650,26 +685,13 @@ jobs:
         java:
           - ${{ inputs.java }}
         modules:
+          # Jobs that usually take 45 minutes or more. Shorter jobs are in pyspark-short.
           - >-
             pyspark-sql, pyspark-resource, pyspark-testing, pyspark-core, pyspark-errors, pyspark-logger
           - >-
-            pyspark-mllib, pyspark-ml, pyspark-ml-connect, pyspark-pipelines
-          - >-
-            pyspark-streaming, pyspark-structured-streaming, pyspark-structured-streaming-connect
-          - >-
-            pyspark-connect
-          - >-
-            pyspark-connect-old-client
-          - >-
-            pyspark-periodic
-          - >-
             pyspark-pandas
           - >-
-            pyspark-pandas-slow
-          - >-
             pyspark-pandas-connect
-          - >-
-            pyspark-pandas-slow-connect
         exclude:
           - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark != 'true' && 'pyspark-sql, pyspark-resource, pyspark-testing, pyspark-core, pyspark-errors, pyspark-logger' }}
           - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark != 'true' && 'pyspark-mllib, pyspark-ml, pyspark-ml-connect' }}
@@ -682,7 +704,7 @@ jobs:
           - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas-slow' }}
           - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas-connect' }}
           - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas-slow-connect' }}
-    env:
+    env: &pyspark-env
       MODULES_TO_TEST: ${{ matrix.modules }}
       HADOOP_PROFILE: ${{ inputs.hadoop }}
       HIVE_PROFILE: hive2.3
@@ -699,7 +721,7 @@ jobs:
       # differential), so the local default of 1000 blows past PYSPARK_TEST_TIMEOUT.
       # Cap CI fuzz volume; the explicit @example edge seeds still always run.
       RUN_HYPOTHESIS_MAX_EXAMPLES: 50
-    steps:
+    steps: &pyspark-steps
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
     - name: Checkout and sync Spark repository
@@ -824,6 +846,55 @@ jobs:
       with:
         name: unit-tests-log-${{ matrix.modules }}--${{ matrix.java }}-${{ inputs.hadoop }}-hive2.3-${{ env.PYTHON_TO_TEST }}
         path: "**/target/unit-tests.log"
+
+  pyspark-short:
+    needs: [precondition, infra-image, precompile, short-test-gate]
+    if: >-
+      fromJson(needs.precondition.outputs.required).pyspark == 'true' ||
+      fromJson(needs.precondition.outputs.required).pyspark-pandas == 'true'
+    name: "Build modules: ${{ matrix.modules }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.pyspark_timeout_minutes }}
+    container:
+      image: ${{ needs.precondition.outputs.image_pyspark_url_link }}
+      options: >-
+        --cap-add=SYS_PTRACE
+        --security-opt seccomp=unconfined
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        java:
+          - ${{ inputs.java }}
+        modules:
+          - >-
+            pyspark-mllib, pyspark-ml, pyspark-ml-connect, pyspark-pipelines
+          - >-
+            pyspark-streaming, pyspark-structured-streaming, pyspark-structured-streaming-connect
+          - >-
+            pyspark-connect
+          - >-
+            pyspark-connect-old-client
+          - >-
+            pyspark-periodic
+          - >-
+            pyspark-pandas-slow
+          - >-
+            pyspark-pandas-slow-connect
+        exclude:
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark != 'true' && 'pyspark-sql, pyspark-resource, pyspark-testing, pyspark-core, pyspark-errors, pyspark-logger' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark != 'true' && 'pyspark-mllib, pyspark-ml, pyspark-ml-connect' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark != 'true' && 'pyspark-streaming, pyspark-structured-streaming, pyspark-structured-streaming-connect' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark != 'true' && 'pyspark-connect' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-connect-old-client != 'true' &&  'pyspark-connect-old-client'}}
+          # pyspark-periodic will only run on pre-merge and scheduled CIs, it contains tests that are not sensitive to pyspark code changes.
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-periodic != 'true' && 'pyspark-periodic' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas-slow' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas-connect' }}
+          - modules: ${{ fromJson(needs.precondition.outputs.required).pyspark-pandas != 'true' && 'pyspark-pandas-slow-connect' }}
+    env: *pyspark-env
+    steps: *pyspark-steps
 
   buf:
     needs: [precondition]

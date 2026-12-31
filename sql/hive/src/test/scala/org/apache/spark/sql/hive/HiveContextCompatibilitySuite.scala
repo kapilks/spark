@@ -18,15 +18,20 @@
 package org.apache.spark.sql.hive
 
 import org.apache.spark.{SparkConf, SparkContext, SparkFunSuite}
+import org.apache.spark.sql.SparkSession
 
 class HiveContextCompatibilitySuite extends SparkFunSuite {
 
   override protected val enableAutoThreadAudit = false
   private var sc: SparkContext = null
   private var hc: HiveContext = null
+  // getOrCreate reuses TestHive's context when it is already running in this JVM. If this suite
+  // creates the context, it must stop it, or TestHive cannot start in later suites.
+  private var ownsSparkContext = false
 
   override def beforeAll(): Unit = {
     super.beforeAll()
+    ownsSparkContext = SparkContext.getActive.isEmpty
     sc = SparkContext.getOrCreate(new SparkConf().setMaster("local").setAppName("test"))
     HiveUtils.newTemporaryConfiguration(useInMemoryDerby = true).foreach { case (k, v) =>
       sc.hadoopConfiguration.set(k, v)
@@ -45,6 +50,11 @@ class HiveContextCompatibilitySuite extends SparkFunSuite {
 
   override def afterAll(): Unit = {
     try {
+      if (ownsSparkContext && sc != null) {
+        sc.stop()
+        SparkSession.clearActiveSession()
+        SparkSession.clearDefaultSession()
+      }
       sc = null
       hc = null
     } finally {
