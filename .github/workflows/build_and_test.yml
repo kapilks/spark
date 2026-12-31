@@ -326,7 +326,15 @@ jobs:
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
             included-tags: org.apache.spark.tags.StreamingSQLTest
-            comment: "- streaming tests"
+            shard: 0/2
+            comment: "- streaming tests 1 of 2"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            included-tags: org.apache.spark.tags.StreamingSQLTest
+            shard: 1/2
+            comment: "- streaming tests 2 of 2"
     env: &build-env
       DEVELOCITY_ACCESS_KEY: ${{ secrets.SPARK_DEVELOCITY_ACCESS_KEY }}
       MODULES_TO_TEST: ${{ matrix.modules }}
@@ -389,8 +397,7 @@ jobs:
         echo "Reusing precompiled artifact, skipping local SBT build."
         # Pick the suite-timings key and the number of test JVMs for this job. Two JVMs per
         # 4-vCPU / 16 GB runner speed up most jobs 1.3-1.5x; api-catalyst gets slower, and yarn
-        # is short, so they stay serial. sql-streaming's join suites slow down about 1.8x when sharing
-        # the CPU, so it is serial too.
+        # is short, so they stay serial.
         case "$MODULES_TO_TEST|$INCLUDED_TAGS|$EXCLUDED_TAGS" in
           core,*) key=core-utils ;;
           api,*) key=api-catalyst ;;
@@ -408,7 +415,7 @@ jobs:
         esac
         export SBT_TEST_TIMINGS_KEY="$key"
         case "$key" in
-          api-catalyst|yarn|sql-streaming|"") export SERIAL_SBT_TESTS=1 ;;
+          api-catalyst|yarn|"") export SERIAL_SBT_TESTS=1 ;;
           *)
             export SBT_TEST_WORKERS=2
             # 2 x (3g heap + metaspace) + a 2g SBT JVM fits in 16 GB. The core job has a test
