@@ -302,6 +302,10 @@ jobs:
         included-tags: [""]
         excluded-tags: [""]
         comment: [""]
+        # Optional per-entry settings, see SparkParallelTestGrouping in project/SparkBuild.scala.
+        suites-include: [""]
+        suites-exclude: [""]
+        shard: [""]
         include:
           - modules: hive
             java: ${{ inputs.java }}
@@ -504,6 +508,10 @@ jobs:
         included-tags: [""]
         excluded-tags: [""]
         comment: [""]
+        # Optional per-entry settings, see SparkParallelTestGrouping in project/SparkBuild.scala.
+        suites-include: [""]
+        suites-exclude: [""]
+        shard: [""]
         include:
           - modules: hive
             java: ${{ inputs.java }}
